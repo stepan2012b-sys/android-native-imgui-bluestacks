@@ -54,24 +54,27 @@ struct InputDevice {
     int fd = -1;
     bool is_touch = false;
     bool is_keyboard = false;
+    bool is_mouse = false;
     bool mt_b = false;
-    bool grabbed = false;
     bool shift = false;
-    int uinput_fd = -1;
     int abs_min_x = 0;
     int abs_max_x = 0;
     int abs_min_y = 0;
     int abs_max_y = 0;
     int current_slot = 0;
     bool gesture_active = false;
-    bool gesture_blocked = false;
     bool gesture_keyboard = false;
+    bool gesture_to_overlay = true;
     bool last_button = false;
     bool has_position = false;
     float last_x = 0.0f;
     float last_y = 0.0f;
+    float mouse_x = 0.0f;
+    float mouse_y = 0.0f;
+    float mouse_wheel_x = 0.0f;
+    float mouse_wheel_y = 0.0f;
+    bool mouse_position_changed = false;
     std::array<TouchSlot, 10> slots{};
-    std::vector<input_event> batch;
 };
 
 static std::vector<InputDevice> s_devices;
@@ -123,6 +126,14 @@ static bool hasAbs(int fd, int code) {
 static bool hasKey(int fd, int code) {
     uint8_t bits[(KEY_CNT + 7) / 8] = {0};
     if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) < 0) {
+        return false;
+    }
+    return (bits[code / 8] >> (code % 8)) & 1;
+}
+
+static bool hasRel(int fd, int code) {
+    uint8_t bits[(REL_CNT + 7) / 8] = {0};
+    if (ioctl(fd, EVIOCGBIT(EV_REL, sizeof(bits)), bits) < 0) {
         return false;
     }
     return (bits[code / 8] >> (code % 8)) & 1;
@@ -387,56 +398,6 @@ static ImVec2 mapTouch(const InputDevice &device, float raw_x, float raw_y) {
                   ny * static_cast<float>(g_display.height));
 }
 
-static int createVirtualTouch(const InputDevice &device) {
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
-    if (fd < 0) {
-        return -1;
-    }
-
-    ioctl(fd, UI_SET_EVBIT, EV_SYN);
-    ioctl(fd, UI_SET_EVBIT, EV_ABS);
-    ioctl(fd, UI_SET_EVBIT, EV_KEY);
-    ioctl(fd, UI_SET_ABSBIT, ABS_X);
-    ioctl(fd, UI_SET_ABSBIT, ABS_Y);
-    ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_X);
-    ioctl(fd, UI_SET_ABSBIT, ABS_MT_POSITION_Y);
-    ioctl(fd, UI_SET_ABSBIT, ABS_MT_SLOT);
-    ioctl(fd, UI_SET_ABSBIT, ABS_MT_TRACKING_ID);
-    ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);
-    ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_FINGER);
-    ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
-
-    uinput_user_dev user_device{};
-    std::snprintf(user_device.name, UINPUT_MAX_NAME_SIZE, "android-native-imgui-touch");
-    user_device.id.bustype = BUS_VIRTUAL;
-    user_device.id.vendor = 0x1209;
-    user_device.id.product = 0x0001;
-    user_device.id.version = 1;
-
-    user_device.absmin[ABS_X] = device.abs_min_x;
-    user_device.absmax[ABS_X] = device.abs_max_x;
-    user_device.absmin[ABS_Y] = device.abs_min_y;
-    user_device.absmax[ABS_Y] = device.abs_max_y;
-    user_device.absmin[ABS_MT_POSITION_X] = device.abs_min_x;
-    user_device.absmax[ABS_MT_POSITION_X] = device.abs_max_x;
-    user_device.absmin[ABS_MT_POSITION_Y] = device.abs_min_y;
-    user_device.absmax[ABS_MT_POSITION_Y] = device.abs_max_y;
-    user_device.absmin[ABS_MT_SLOT] = 0;
-    user_device.absmax[ABS_MT_SLOT] = 9;
-    user_device.absmin[ABS_MT_TRACKING_ID] = 0;
-    user_device.absmax[ABS_MT_TRACKING_ID] = 65535;
-
-    if (write(fd, &user_device, sizeof(user_device)) < 0) {
-        close(fd);
-        return -1;
-    }
-    if (ioctl(fd, UI_DEV_CREATE) < 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
 static void openDevices() {
     DIR *dir = opendir("/dev/input");
     if (!dir) {
@@ -466,9 +427,12 @@ static void openDevices() {
         if (!device.is_touch) {
             device.is_touch = hasAbs(fd, ABS_X) && hasAbs(fd, ABS_Y) && hasKey(fd, BTN_TOUCH);
         }
-        device.is_keyboard = !device.is_touch && hasKey(fd, KEY_A) && hasKey(fd, KEY_SPACE);
+        device.is_keyboard = hasKey(fd, KEY_A) && hasKey(fd, KEY_SPACE);
+        device.is_mouse = !device.is_touch &&
+                          hasRel(fd, REL_X) && hasRel(fd, REL_Y) &&
+                          hasKey(fd, BTN_LEFT);
 
-        if (!device.is_touch && !device.is_keyboard) {
+        if (!device.is_touch && !device.is_keyboard && !device.is_mouse) {
             close(fd);
             continue;
         }
@@ -491,18 +455,16 @@ static void openDevices() {
                 continue;
             }
 
-            device.uinput_fd = createVirtualTouch(device);
-            if (device.uinput_fd >= 0 && ioctl(fd, EVIOCGRAB, 1) == 0) {
-                device.grabbed = true;
-            } else if (device.uinput_fd >= 0) {
-                close(device.uinput_fd);
-                device.uinput_fd = -1;
-            }
-            ANI_LOG("%s touch mt_b=%d range=%d..%d,%d..%d grab=%d uinput=%d",
+            ANI_LOG("%s touch mt_b=%d range=%d..%d,%d..%d (system events left ungrabbed)",
                     path.c_str(), device.mt_b, device.abs_min_x, device.abs_max_x,
-                    device.abs_min_y, device.abs_max_y, device.grabbed ? 1 : 0,
-                    device.uinput_fd);
-        } else {
+                    device.abs_min_y, device.abs_max_y);
+        }
+        if (device.is_mouse) {
+            device.mouse_x = static_cast<float>(g_display.width) * 0.5f;
+            device.mouse_y = static_cast<float>(g_display.height) * 0.5f;
+            ANI_LOG("%s relative mouse", path.c_str());
+        }
+        if (device.is_keyboard) {
             ANI_LOG("%s keyboard", path.c_str());
         }
 
@@ -598,24 +560,21 @@ static void reportTouch(InputDevice &device) {
 
     if (!device.gesture_active && any_down) {
         device.gesture_active = true;
-        device.gesture_blocked = false;
         device.gesture_keyboard = false;
+        device.gesture_to_overlay = !g_touch_through.load();
         if (primary >= 0) {
             const TouchSlot &slot = device.slots[primary];
             ImVec2 point = mapTouch(device, slot.raw_x, slot.raw_y);
-            if (isPointOnKeyboard(point.x, point.y)) {
+            if (device.gesture_to_overlay && isPointOnKeyboard(point.x, point.y)) {
                 device.gesture_keyboard = true;
                 QueuedInput tap;
                 tap.kind = QueuedInput::Tap;
                 tap.x = point.x;
                 tap.y = point.y;
                 push(tap);
-            } else if (!g_touch_through.load() && isPointOnMenu(point.x, point.y)) {
-                device.gesture_blocked = true;
             }
-            ANI_LOG("gesture start %.0f,%.0f keyboard=%d blocked=%d touchThrough=%d",
-                    point.x, point.y, device.gesture_keyboard ? 1 : 0,
-                    device.gesture_blocked ? 1 : 0, g_touch_through.load() ? 1 : 0);
+            ANI_LOG("gesture start %.0f,%.0f keyboard=%d",
+                    point.x, point.y, device.gesture_keyboard ? 1 : 0);
         }
     }
 
@@ -625,21 +584,23 @@ static void reportTouch(InputDevice &device) {
         device.last_x = point.x;
         device.last_y = point.y;
 
-        QueuedInput move;
-        move.kind = QueuedInput::MousePos;
-        move.x = point.x;
-        move.y = point.y;
-        push(move);
+        if (device.gesture_to_overlay) {
+            QueuedInput move;
+            move.kind = QueuedInput::MousePos;
+            move.x = point.x;
+            move.y = point.y;
+            push(move);
 
-        if (!device.last_button && !device.gesture_keyboard) {
-            QueuedInput down;
-            down.kind = QueuedInput::MouseButton;
-            down.button = 0;
-            down.down = true;
-            down.x = point.x;
-            down.y = point.y;
-            push(down);
-            device.last_button = true;
+            if (!device.last_button && !device.gesture_keyboard) {
+                QueuedInput down;
+                down.kind = QueuedInput::MouseButton;
+                down.button = 0;
+                down.down = true;
+                down.x = point.x;
+                down.y = point.y;
+                push(down);
+                device.last_button = true;
+            }
         }
     } else if (device.last_button) {
         QueuedInput up;
@@ -652,23 +613,15 @@ static void reportTouch(InputDevice &device) {
         device.last_button = false;
     }
 
-    if (device.uinput_fd >= 0 && !device.gesture_blocked && !device.gesture_keyboard &&
-        !device.batch.empty()) {
-        write(device.uinput_fd, device.batch.data(), device.batch.size() * sizeof(input_event));
-    }
-    device.batch.clear();
-
     if (device.gesture_active && !any_down) {
         keyboardRelease();
         device.gesture_active = false;
-        device.gesture_blocked = false;
         device.gesture_keyboard = false;
+        device.gesture_to_overlay = true;
     }
 }
 
 static void handleTouchEvent(InputDevice &device, const input_event &event) {
-    device.batch.push_back(event);
-
     if (event.type == EV_ABS) {
         if (event.code == ABS_MT_SLOT) {
             if (event.value >= 0 && event.value < static_cast<int>(device.slots.size())) {
@@ -731,6 +684,82 @@ static void handleTouchEvent(InputDevice &device, const input_event &event) {
         }
     } else if (event.type == EV_SYN && event.code == SYN_REPORT) {
         reportTouch(device);
+    }
+}
+
+static void handleMouseEvent(InputDevice &device, const input_event &event) {
+    if (event.type == EV_REL) {
+        switch (event.code) {
+            case REL_X:
+                device.mouse_x += static_cast<float>(event.value);
+                device.mouse_position_changed = true;
+                break;
+            case REL_Y:
+                device.mouse_y += static_cast<float>(event.value);
+                device.mouse_position_changed = true;
+                break;
+            case REL_WHEEL:
+                device.mouse_wheel_y += static_cast<float>(event.value);
+                break;
+            case REL_HWHEEL:
+                device.mouse_wheel_x += static_cast<float>(event.value);
+                break;
+        }
+        return;
+    }
+
+    if (event.type == EV_KEY) {
+        int button = -1;
+        switch (event.code) {
+            case BTN_LEFT: button = 0; break;
+            case BTN_RIGHT: button = 1; break;
+            case BTN_MIDDLE: button = 2; break;
+            default: return;
+        }
+        if (event.value != 0 && event.value != 1) {
+            return;
+        }
+
+        QueuedInput position;
+        position.kind = QueuedInput::MousePos;
+        position.mouse_source = ImGuiMouseSource_Mouse;
+        position.x = device.mouse_x;
+        position.y = device.mouse_y;
+        push(position);
+
+        QueuedInput click;
+        click.kind = QueuedInput::MouseButton;
+        click.button = button;
+        click.down = event.value == 1;
+        click.x = device.mouse_x;
+        click.y = device.mouse_y;
+        push(click);
+        return;
+    }
+
+    if (event.type == EV_SYN && event.code == SYN_REPORT) {
+        device.mouse_x = std::clamp(device.mouse_x, 0.0f,
+                                    static_cast<float>(std::max(0, g_display.width - 1)));
+        device.mouse_y = std::clamp(device.mouse_y, 0.0f,
+                                    static_cast<float>(std::max(0, g_display.height - 1)));
+        if (device.mouse_position_changed) {
+            QueuedInput position;
+            position.kind = QueuedInput::MousePos;
+            position.mouse_source = ImGuiMouseSource_Mouse;
+            position.x = device.mouse_x;
+            position.y = device.mouse_y;
+            push(position);
+            device.mouse_position_changed = false;
+        }
+        if (device.mouse_wheel_x != 0.0f || device.mouse_wheel_y != 0.0f) {
+            QueuedInput wheel;
+            wheel.kind = QueuedInput::MouseWheel;
+            wheel.x = device.mouse_wheel_x;
+            wheel.y = device.mouse_wheel_y;
+            push(wheel);
+            device.mouse_wheel_x = 0.0f;
+            device.mouse_wheel_y = 0.0f;
+        }
     }
 }
 
@@ -799,7 +828,11 @@ static void inputLoop() {
             for (size_t j = 0; j < total; ++j) {
                 if (s_devices[i].is_touch) {
                     handleTouchEvent(s_devices[i], events[j]);
-                } else {
+                }
+                if (s_devices[i].is_mouse) {
+                    handleMouseEvent(s_devices[i], events[j]);
+                }
+                if (s_devices[i].is_keyboard) {
                     handleKeyEvent(s_devices[i], events[j]);
                 }
             }
@@ -831,13 +864,6 @@ void shutdownInput() {
         s_input_thread.join();
     }
     for (auto &device : s_devices) {
-        if (device.uinput_fd >= 0) {
-            ioctl(device.uinput_fd, UI_DEV_DESTROY);
-            close(device.uinput_fd);
-        }
-        if (device.grabbed) {
-            ioctl(device.fd, EVIOCGRAB, 0);
-        }
         close(device.fd);
     }
     s_devices.clear();
@@ -871,7 +897,7 @@ void drainInput(ImGuiIO &io) {
 
         switch (event.kind) {
             case QueuedInput::MousePos:
-                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                io.AddMouseSourceEvent(event.mouse_source);
                 io.AddMousePosEvent(event.x, event.y);
                 keyboardMove(event.x, event.y);
                 break;

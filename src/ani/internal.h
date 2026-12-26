@@ -47,6 +47,7 @@ struct QueuedInput {
     };
 
     Kind kind = MousePos;
+    ImGuiMouseSource mouse_source = ImGuiMouseSource_TouchScreen;
     float x = 0.0f;
     float y = 0.0f;
     int button = 0;
