@@ -871,30 +871,13 @@ void shutdownInput() {
 }
 
 void drainInput(ImGuiIO &io) {
-    static std::vector<QueuedInput> carry;
     std::vector<QueuedInput> events;
     {
         std::lock_guard<std::mutex> lock(s_queue_mutex);
         events.swap(s_queue);
     }
-    if (!carry.empty()) {
-        events.insert(events.begin(), carry.begin(), carry.end());
-        carry.clear();
-    }
 
-    bool pressed[3] = {false, false, false};
     for (const auto &event : events) {
-        if (event.kind == QueuedInput::MouseButton) {
-            if (event.down) {
-                if (event.button >= 0 && event.button < 3) {
-                    pressed[event.button] = true;
-                }
-            } else if (event.button >= 0 && event.button < 3 && pressed[event.button]) {
-                carry.push_back(event);
-                continue;
-            }
-        }
-
         switch (event.kind) {
             case QueuedInput::MousePos:
                 io.AddMouseSourceEvent(event.mouse_source);
