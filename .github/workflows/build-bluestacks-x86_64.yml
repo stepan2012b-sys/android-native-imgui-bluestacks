@@ -67,7 +67,9 @@ jobs:
           chmod 0755 dist/android-native-imgui-x86_64-api28/android-native-imgui
           cp elf_dependencies.txt dist/android-native-imgui-x86_64-api28/elf_dependencies.txt
           cp README.md dist/android-native-imgui-x86_64-api28/README.txt
-          sha256sum dist/android-native-imgui-x86_64-api28/android-native-imgui > dist/android-native-imgui-x86_64-api28/SHA256SUMS
+          cd dist/android-native-imgui-x86_64-api28
+          sha256sum android-native-imgui > SHA256SUMS
+          cd ../..
           cd dist
           zip -r android-native-imgui-bluestacks-x86_64-api28.zip android-native-imgui-x86_64-api28
 
