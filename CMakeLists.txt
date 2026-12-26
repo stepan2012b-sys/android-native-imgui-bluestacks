@@ -66,7 +66,7 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE OR CMAKE_TOOLCHAIN_FILE STREQUAL "")
     message(STATUS "Using NDK: ${_ani_ndk}")
 endif()
 
-set(ANDROID_PLATFORM "android-21" CACHE STRING "" FORCE)
+set(ANDROID_PLATFORM "android-28" CACHE STRING "Android API level")
 set(ANDROID_STL "c++_static" CACHE STRING "" FORCE)
 message(STATUS "Using ABI: ${ANDROID_ABI}")
 

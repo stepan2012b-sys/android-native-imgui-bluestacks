@@ -1,0 +1,86 @@
+name: Build BlueStacks x86_64 API 28
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - bluestacks-x86_64-api28
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_ABI: x86_64
+      ANDROID_PLATFORM: android-28
+      NDK_VERSION: 28.2.13676358
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        shell: bash
+        run: |
+          sdkmanager --install "ndk;${NDK_VERSION}" "platform-tools"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build/x86_64 \
+            -G Ninja \
+            -DANDROID_ABI=x86_64 \
+            -DANDROID_PLATFORM=android-28 \
+            -DANI_BUILD_EXAMPLES=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+
+      - name: Build
+        shell: bash
+        run: cmake --build build/x86_64 --target android-native-imgui -j 4
+
+      - name: Inspect ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=build/x86_64/android-native-imgui
+          test -f "$BIN"
+          file "$BIN"
+          readelf -h "$BIN" | grep -E "Class:|Data:|Machine:|Type:"
+          readelf -h "$BIN" | grep -q "Advanced Micro Devices X86-64"
+          readelf -l "$BIN" | grep -q "DYN"
+          readelf -d "$BIN" | grep -E "NEEDED|RPATH|RUNPATH" > elf_dependencies.txt || true
+          cat elf_dependencies.txt
+
+      - name: Stage artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/android-native-imgui-x86_64-api28
+          cp build/x86_64/android-native-imgui dist/android-native-imgui-x86_64-api28/android-native-imgui
+          chmod 0755 dist/android-native-imgui-x86_64-api28/android-native-imgui
+          cp elf_dependencies.txt dist/android-native-imgui-x86_64-api28/elf_dependencies.txt
+          cp README.md dist/android-native-imgui-x86_64-api28/README.txt
+          sha256sum dist/android-native-imgui-x86_64-api28/android-native-imgui > dist/android-native-imgui-x86_64-api28/SHA256SUMS
+          cd dist
+          zip -r android-native-imgui-bluestacks-x86_64-api28.zip android-native-imgui-x86_64-api28
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-native-imgui-bluestacks-x86_64-api28
+          path: dist/android-native-imgui-bluestacks-x86_64-api28.zip
+          if-no-files-found: error
+          compression-level: 9
