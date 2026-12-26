@@ -55,7 +55,12 @@ struct InputDevice {
     bool is_touch = false;
     bool is_keyboard = false;
     bool is_mouse = false;
+    bool mouse_absolute = false;
     bool mt_b = false;
+    bool mt_a = false;
+    bool mt_a_saw_report = false;
+    bool mt_a_frame_contact = false;
+    bool mt_a_contact_has_position = false;
     bool shift = false;
     int abs_min_x = 0;
     int abs_max_x = 0;
@@ -71,6 +76,8 @@ struct InputDevice {
     float last_y = 0.0f;
     float mouse_x = 0.0f;
     float mouse_y = 0.0f;
+    float mouse_raw_x = 0.0f;
+    float mouse_raw_y = 0.0f;
     float mouse_wheel_x = 0.0f;
     float mouse_wheel_y = 0.0f;
     bool mouse_position_changed = false;
@@ -424,13 +431,17 @@ static void openDevices() {
         device.fd = fd;
         device.is_touch = hasAbs(fd, ABS_MT_POSITION_X) && hasAbs(fd, ABS_MT_POSITION_Y);
         device.mt_b = device.is_touch && hasAbs(fd, ABS_MT_SLOT);
+        device.mt_a = device.is_touch && !device.mt_b;
         if (!device.is_touch) {
             device.is_touch = hasAbs(fd, ABS_X) && hasAbs(fd, ABS_Y) && hasKey(fd, BTN_TOUCH);
         }
         device.is_keyboard = hasKey(fd, KEY_A) && hasKey(fd, KEY_SPACE);
-        device.is_mouse = !device.is_touch &&
-                          hasRel(fd, REL_X) && hasRel(fd, REL_Y) &&
-                          hasKey(fd, BTN_LEFT);
+        device.mouse_absolute = !device.is_touch &&
+                                hasAbs(fd, ABS_X) && hasAbs(fd, ABS_Y) &&
+                                hasKey(fd, BTN_LEFT);
+        device.is_mouse = !device.is_touch && hasKey(fd, BTN_LEFT) &&
+                          ((hasRel(fd, REL_X) && hasRel(fd, REL_Y)) ||
+                           device.mouse_absolute);
 
         if (!device.is_touch && !device.is_keyboard && !device.is_mouse) {
             close(fd);
@@ -455,14 +466,36 @@ static void openDevices() {
                 continue;
             }
 
-            ANI_LOG("%s touch mt_b=%d range=%d..%d,%d..%d (system events left ungrabbed)",
-                    path.c_str(), device.mt_b, device.abs_min_x, device.abs_max_x,
+            ANI_LOG("%s touch mt_a=%d mt_b=%d range=%d..%d,%d..%d (system events left ungrabbed)",
+                    path.c_str(), device.mt_a, device.mt_b, device.abs_min_x, device.abs_max_x,
                     device.abs_min_y, device.abs_max_y);
         }
         if (device.is_mouse) {
             device.mouse_x = static_cast<float>(g_display.width) * 0.5f;
             device.mouse_y = static_cast<float>(g_display.height) * 0.5f;
-            ANI_LOG("%s relative mouse", path.c_str());
+            if (device.mouse_absolute) {
+                input_absinfo abs_x{};
+                input_absinfo abs_y{};
+                if (ioctl(fd, EVIOCGABS(ABS_X), &abs_x) < 0 ||
+                    ioctl(fd, EVIOCGABS(ABS_Y), &abs_y) < 0 ||
+                    abs_x.maximum <= abs_x.minimum || abs_y.maximum <= abs_y.minimum) {
+                    close(fd);
+                    continue;
+                }
+                device.abs_min_x = abs_x.minimum;
+                device.abs_max_x = abs_x.maximum;
+                device.abs_min_y = abs_y.minimum;
+                device.abs_max_y = abs_y.maximum;
+                device.mouse_raw_x =
+                    (static_cast<float>(device.abs_min_x) + device.abs_max_x) * 0.5f;
+                device.mouse_raw_y =
+                    (static_cast<float>(device.abs_min_y) + device.abs_max_y) * 0.5f;
+                ImVec2 position = mapTouch(device, device.mouse_raw_x, device.mouse_raw_y);
+                device.mouse_x = position.x;
+                device.mouse_y = position.y;
+            }
+            ANI_LOG("%s %s mouse", path.c_str(),
+                    device.mouse_absolute ? "absolute" : "relative");
         }
         if (device.is_keyboard) {
             ANI_LOG("%s keyboard", path.c_str());
@@ -666,9 +699,15 @@ static void handleTouchEvent(InputDevice &device, const input_event &event) {
         } else if (event.code == ABS_MT_POSITION_X || event.code == ABS_X) {
             slot->raw_x = static_cast<float>(event.value);
             device.has_position = true;
+            if (device.mt_a && event.code == ABS_MT_POSITION_X) {
+                device.mt_a_contact_has_position = true;
+            }
         } else if (event.code == ABS_MT_POSITION_Y || event.code == ABS_Y) {
             slot->raw_y = static_cast<float>(event.value);
             device.has_position = true;
+            if (device.mt_a && event.code == ABS_MT_POSITION_Y) {
+                device.mt_a_contact_has_position = true;
+            }
         }
     } else if (event.type == EV_KEY && event.code == BTN_TOUCH) {
         if (!device.mt_b) {
@@ -682,12 +721,44 @@ static void handleTouchEvent(InputDevice &device, const input_event &event) {
                 }
             }
         }
+    } else if (event.type == EV_SYN && event.code == SYN_MT_REPORT && device.mt_a) {
+        device.mt_a_saw_report = true;
+        if (device.mt_a_contact_has_position) {
+            device.mt_a_frame_contact = true;
+        }
+        device.mt_a_contact_has_position = false;
     } else if (event.type == EV_SYN && event.code == SYN_REPORT) {
+        if (device.mt_a) {
+            if (device.mt_a_contact_has_position) {
+                device.mt_a_frame_contact = true;
+            }
+            if (device.mt_a_saw_report || device.mt_a_contact_has_position) {
+                device.slots[0].down = device.mt_a_frame_contact;
+            }
+            device.mt_a_saw_report = false;
+            device.mt_a_frame_contact = false;
+            device.mt_a_contact_has_position = false;
+        }
         reportTouch(device);
     }
 }
 
 static void handleMouseEvent(InputDevice &device, const input_event &event) {
+    if (device.mouse_absolute && event.type == EV_ABS) {
+        if (event.code == ABS_X || event.code == ABS_Y) {
+            if (event.code == ABS_X) {
+                device.mouse_raw_x = static_cast<float>(event.value);
+            } else {
+                device.mouse_raw_y = static_cast<float>(event.value);
+            }
+            ImVec2 position = mapTouch(device, device.mouse_raw_x, device.mouse_raw_y);
+            device.mouse_x = position.x;
+            device.mouse_y = position.y;
+            device.mouse_position_changed = true;
+        }
+        return;
+    }
+
     if (event.type == EV_REL) {
         switch (event.code) {
             case REL_X:
