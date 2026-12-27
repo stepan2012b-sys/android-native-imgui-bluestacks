@@ -67,6 +67,23 @@ jobs:
           chmod 0755 dist/android-native-imgui-x86_64-api28/android-native-imgui
           cp elf_dependencies.txt dist/android-native-imgui-x86_64-api28/elf_dependencies.txt
           cp README.md dist/android-native-imgui-x86_64-api28/README.txt
+          bash scripts/package-self-extracting.sh \
+            dist/android-native-imgui-x86_64-api28/android-native-imgui \
+            dist/android-native-imgui-x86_64-api28/bluestacks-overlay.sh
+          sh -n dist/android-native-imgui-x86_64-api28/bluestacks-overlay.sh
+          python3 - <<'PY'
+          import base64
+          from pathlib import Path
+
+          wrapper = Path("dist/android-native-imgui-x86_64-api28/bluestacks-overlay.sh")
+          source = Path("dist/android-native-imgui-x86_64-api28/android-native-imgui")
+          lines = wrapper.read_text().splitlines()
+          start = next(i for i, line in enumerate(lines) if line == "base64 -d > \"$tmp_path\" <<'ANI_ELF_PAYLOAD'")
+          end = lines.index("ANI_ELF_PAYLOAD", start + 1)
+          embedded = base64.b64decode("".join(lines[start + 1:end]), validate=True)
+          if embedded != source.read_bytes():
+              raise SystemExit("Embedded ELF does not match the original build output")
+          PY
           cd dist/android-native-imgui-x86_64-api28
           sha256sum android-native-imgui > SHA256SUMS
           cd ../..
@@ -77,6 +94,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: android-native-imgui-bluestacks-x86_64-api28
-          path: dist/android-native-imgui-bluestacks-x86_64-api28.zip
+          path: |
+            dist/android-native-imgui-bluestacks-x86_64-api28.zip
+            dist/android-native-imgui-x86_64-api28/bluestacks-overlay.sh
           if-no-files-found: error
           compression-level: 9
