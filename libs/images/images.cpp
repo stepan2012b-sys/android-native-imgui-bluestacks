@@ -441,6 +441,24 @@ const char *Viewer::error() const {
     return impl_->error.c_str();
 }
 
+bool drawBackground(const char *path, ImDrawList *drawList, const ImVec2 &min,
+                    const ImVec2 &max, ImU32 tint) {
+    if (!path || !drawList) {
+        ani::logMessage("cannot draw image background: invalid path or draw list");
+        return false;
+    }
+
+    ResolvedTexture resolved;
+    if (!resolveTexture(path, resolved)) {
+        ani::logMessage("cannot draw image background: %s", resolved.error.c_str());
+        return false;
+    }
+
+    drawList->AddImage(ImTextureRef(static_cast<ImTextureID>(resolved.texture->id)),
+                       min, max, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
+    return true;
+}
+
 }
 
 namespace ani {

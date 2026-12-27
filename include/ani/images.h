@@ -9,6 +9,8 @@
 #include <memory>
 #include <string>
 
+#include "imgui.h"
+
 void showImage(const char *path, float height = 0.0f, float width = 0.0f,
                bool separateWindow = false);
 void hideImage(const char *path);
@@ -46,5 +48,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+bool drawBackground(const char *path, ImDrawList *drawList, const ImVec2 &min,
+                    const ImVec2 &max, ImU32 tint);
 
 }
