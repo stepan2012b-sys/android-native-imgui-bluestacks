@@ -1,0 +1,92 @@
+name: Build uploaded menu for arm64
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - menu.zip
+      - .github/workflows/build-menu-arm64.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      NDK_VERSION: 28.2.13676358
+      ANDROID_ABI: arm64-v8a
+      ANDROID_PLATFORM: android-21
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find /usr/local/lib/android/sdk/cmdline-tools -type f -name sdkmanager | sort -V | tail -1)"
+          test -n "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Validate and extract menu archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+
+          archive = Path("menu.zip")
+          required = {
+              "jni/Android.mk",
+              "jni/Application.mk",
+              "jni/src/main.cpp",
+          }
+          with ZipFile(archive) as source:
+              names = set()
+              for entry in source.infolist():
+                  path = PurePosixPath(entry.filename)
+                  if path.is_absolute() or ".." in path.parts or "\\" in entry.filename:
+                      raise SystemExit(f"Unsafe archive path: {entry.filename}")
+                  mode = entry.external_attr >> 16
+                  if mode & 0o170000 == 0o120000:
+                      raise SystemExit(f"Symlinks are not allowed: {entry.filename}")
+                  names.add(entry.filename)
+              missing = required - names
+              if missing:
+                  raise SystemExit(f"Missing required files: {', '.join(sorted(missing))}")
+              source.extractall("menu-src")
+          PY
+
+      - name: Build arm64 executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          "$ANDROID_NDK_HOME/ndk-build" \
+            NDK_PROJECT_PATH="$PWD/menu-src" \
+            APP_BUILD_SCRIPT="$PWD/menu-src/jni/Android.mk" \
+            NDK_APPLICATION_MK="$PWD/menu-src/jni/Application.mk" \
+            NDK_OUT="$PWD/build/obj" \
+            NDK_LIBS_OUT="$PWD/dist" \
+            -j4
+          test -f dist/arm64-v8a/menu.sh
+          chmod 0755 dist/arm64-v8a/menu.sh
+          file dist/arm64-v8a/menu.sh
+          readelf -h dist/arm64-v8a/menu.sh | grep -E "Class:|Data:|Machine:|Type:"
+          readelf -h dist/arm64-v8a/menu.sh | grep -q "AArch64"
+          readelf -h dist/arm64-v8a/menu.sh | grep -q "DYN"
+          readelf -d dist/arm64-v8a/menu.sh | grep -E "NEEDED|RPATH|RUNPATH" > dist/arm64-v8a/elf_dependencies.txt || true
+          sha256sum dist/arm64-v8a/menu.sh > dist/arm64-v8a/SHA256SUMS
+
+      - name: Upload arm64 executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: menu-arm64-v8a-api21
+          path: dist/arm64-v8a/
+          if-no-files-found: error
+          compression-level: 9
